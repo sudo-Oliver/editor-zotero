@@ -1,0 +1,23 @@
+[package]
+name = "editor-zotero"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+# The API grows on the editor's branch `exp/addons`, so this builds against
+# the checkout beside this repo until that branch is on GitHub.
+addon_api = { path = "../Editor/crates/addon_api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Reads Zotero's database while Zotero is closed. Bundled, with FTS5 for its full-text index.
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[dev-dependencies]
+# The editor's own BibTeX reader, to check every entry this add-on writes.
+citations = { path = "../Editor/crates/citations" }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

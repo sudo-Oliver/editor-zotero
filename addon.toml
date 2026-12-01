@@ -1,0 +1,16 @@
+id = "editor-zotero"
+name = "Zotero"
+version = "0.1.0"
+author = "Olli"
+description = "Cite from your Zotero library: search it in the citation menu, also in the text of your PDFs, keep a collection in step with a bibliography of the project, and open the PDF of a source. Works offline with Zotero on this computer."
+api = 2
+activation = "project"
+program = "editor-zotero"
+icon = "icon.svg"
+permissions = ["read_project", "edit_documents", "citations"]
+url_schemes = ["zotero"]
+
+[[commands]]
+id = "from-zotero"
+label = "From Zotero…"
+menus = ["new_file"]
