@@ -29,7 +29,7 @@ enum Source {
     Local { version: u64 },
     /// Zotero's database, read directly: Zotero is closed, or runs without
     /// its API, which `api_off` tells.
-    Offline { stamp: Vec<Option<SystemTime>>, api_off: bool },
+    Offline { stamp: Vec<Option<(SystemTime, u64)>>, api_off: bool },
     Unavailable(Unavailable),
     /// The editor lacks what this add-on needs.
     OldEditor,
@@ -196,6 +196,8 @@ impl App {
                 if let Some(dialog) = &mut self.dialog {
                     dialog.choice = selected;
                 }
+                // The host draws the choice it is sent, so send it back.
+                self.show_dialog();
             }
             HostMessage::Submit { id, text } if id == "create" => self.create(text.trim()),
             HostMessage::DialogClosed => self.dialog = None,
@@ -226,6 +228,14 @@ impl App {
                 }
                 _ => {}
             },
+            // A key the user's own bibliography takes or gives back moves
+            // between it and the linked ones, so each link syncs again.
+            HostMessage::Saved { path } if path.ends_with(".bib") && !self.links.iter().any(|link| link.path == path) => {
+                for link in self.links.clone() {
+                    self.sync(&link);
+                }
+                self.poll();
+            }
             HostMessage::Saved { .. } | HostMessage::ProjectOpened { .. } => self.poll(),
             _ => {}
         }
@@ -323,14 +333,23 @@ impl App {
             }
             Err(why) => {
                 let read = self.data_dir.clone().map(|dir| {
-                    let database = crate::sqlite::Database::open(&dir)?;
-                    Ok::<_, String>((dir, database.items()?, database.collections()?))
+                    // Taken before reading, so that a change while reading is read again.
+                    let stamp = crate::sqlite::stamp(&dir);
+                    crate::sqlite::read(&dir, |database| Ok((database.items()?, database.collections()?))).map(|read| (stamp, read))
                 });
                 match read {
-                    Some(Ok((dir, items, collections))) => {
+                    Some(Ok((stamp, (items, collections)))) => {
                         self.items = items;
                         self.collections = collections;
-                        Source::Offline { stamp: crate::sqlite::stamp(&dir), api_off: api == Err(Unavailable::Disabled) }
+                        Source::Offline { stamp, api_off: api == Err(Unavailable::Disabled) }
+                    }
+                    // A read that failed while Zotero writes keeps what was
+                    // read before; the next poll tries again.
+                    Some(Err(_)) if matches!(self.source, Source::Offline { .. }) && !self.items.is_empty() => {
+                        if let Source::Offline { stamp, .. } = &mut self.source {
+                            stamp.clear();
+                        }
+                        return;
                     }
                     Some(Err(error)) => {
                         self.items.clear();
@@ -362,6 +381,9 @@ impl App {
     /// request, or a look at the database's file times, and nothing more.
     pub fn poll(&mut self) {
         self.last_poll = Some(Instant::now());
+        for link in self.links.clone() {
+            self.deleted(&link);
+        }
         // A sync the editor could not do yet, such as while it still reads
         // the bibliography or the file has unsaved changes, comes again.
         let waiting: Vec<Link> = self.links.iter().filter(|link| self.link_states.get(&link.path).is_some_and(|state| state.error.is_some())).cloned().collect();
@@ -385,6 +407,22 @@ impl App {
             Source::Unavailable(_) if local::check().is_ok() || crate::sqlite::data_dir().is_some() => self.connect(),
             _ => {}
         }
+    }
+
+    /// A linked file the user deleted or renamed after it was written once
+    /// (the editor keeps its sync state as `.editor/managed/<path>.json`)
+    /// stays gone, and its link and banner go with it.
+    fn deleted(&mut self, link: &Link) -> bool {
+        let Some(project) = &self.project else {
+            return false;
+        };
+        let state = project.join(".editor/managed").join(format!("{}.json", link.path.replace(['/', '\\'], "_")));
+        if project.join(&link.path).exists() || !state.exists() {
+            return false;
+        }
+        std::fs::remove_file(&state).ok();
+        self.clicked(&format!("unlink:{}", link.path));
+        true
     }
 
     /// Whether the main loop should poll now, also while messages keep coming.
@@ -478,7 +516,7 @@ impl App {
             return;
         };
         let details: Details = match (&self.data_dir, &self.source) {
-            (Some(dir), _) => crate::sqlite::Database::open(dir).and_then(|database| database.details(dir, &item.library_id(), &item.key)),
+            (Some(dir), _) => crate::sqlite::read(dir, |database| database.details(dir, &item.library_id(), &item.key)),
             (None, Source::Local { .. }) => local::details(&item.library_id(), &item.key),
             _ => Ok(Details::default()),
         }
@@ -601,6 +639,9 @@ impl App {
         if !self.has("bib_sync") {
             return;
         }
+        if self.deleted(link) {
+            return;
+        }
         let covered = link.covers(&self.items, &self.collections);
         let owned: Vec<Item> = covered.into_iter().cloned().collect();
         let representatives = crate::dedupe::representatives(&owned);
@@ -633,6 +674,15 @@ impl App {
         let (text, tone) = match self.link_states.get(path) {
             _ if !available => (format!("{place}: the Zotero library is not available on this computer."), Tone::Warning),
             Some(LinkState { error: Some(error), .. }) => (format!("{place}: {error}"), Tone::Warning),
+            // A clone of the project on a computer whose Zotero lacks some
+            // sources yet: the file keeps them, and the user learns why.
+            Some(LinkState { report: Some(report), .. }) if !report.not_here.is_empty() => (
+                format!("{place} \u{b7} {} not in Zotero on this computer yet: let Zotero sync", match report.not_here.len() {
+                    1 => "1 source".to_string(),
+                    count => format!("{count} sources"),
+                }),
+                Tone::Warning,
+            ),
             Some(LinkState { report: Some(report), .. }) if !report.changed_since_edit.is_empty() => (
                 format!("{place} \u{b7} {} entries \u{b7} changed in Zotero after your edit: {}", report.entries, report.changed_since_edit.join(", ")),
                 Tone::Warning,
@@ -798,6 +848,14 @@ impl App {
                     if let Some(report) = state.and_then(|state| state.report.as_ref()) {
                         if !report.kept_edits.is_empty() {
                             card.push(text(format!("Kept your edits: {}.", report.kept_edits.join(", ")), true));
+                        }
+                        if !report.not_here.is_empty() {
+                            card.push(Node::Alert {
+                                text: format!(
+                                    "Not in Zotero on this computer yet, so kept as they are: {}. Let Zotero sync on this computer (Zotero settings, Sync), and this file updates by itself. Without Zotero sync, add these sources to Zotero here.",
+                                    report.not_here.join(", ")
+                                ),
+                            });
                         }
                         if !report.changed_since_edit.is_empty() {
                             card.push(Node::Alert { text: format!("Changed in Zotero after your edit, so not updated: {}.", report.changed_since_edit.join(", ")) });

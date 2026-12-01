@@ -38,27 +38,58 @@ pub fn data_dir() -> Option<PathBuf> {
     dir.join("zotero.sqlite").is_file().then_some(dir)
 }
 
-/// When any of Zotero's files last changed, to read again only then.
-pub fn stamp(dir: &Path) -> Vec<Option<SystemTime>> {
-    ["zotero.sqlite", "zotero.sqlite-wal", "fulltext.sqlite", "fulltext.sqlite-wal"].iter().map(|name| std::fs::metadata(dir.join(name)).and_then(|meta| meta.modified()).ok()).collect()
+/// When and to what size any of Zotero's files last changed, to read again only then.
+pub fn stamp(dir: &Path) -> Vec<Option<(SystemTime, u64)>> {
+    ["zotero.sqlite", "zotero.sqlite-wal", "fulltext.sqlite", "fulltext.sqlite-wal"]
+        .iter()
+        .map(|name| std::fs::metadata(dir.join(name)).ok().and_then(|meta| Some((meta.modified().ok()?, meta.len()))))
+        .collect()
 }
 
-/// Opens without taking a lock. A write-ahead log with content means Zotero
-/// runs or ended abruptly; then a normal read-only open sees it, if Zotero
-/// lets one, else the file as it is.
-fn open(path: &Path) -> Result<Connection, String> {
-    let wal = std::fs::metadata(format!("{}-wal", path.display())).map(|meta| meta.len()).unwrap_or(0);
+/// Opens without ever writing or blocking Zotero. A normal read-only
+/// connection sees Zotero's latest writes, and a read in one transaction is
+/// one consistent snapshot. Zotero by default keeps its database to itself
+/// while it runs; then the file is read as it is (`immutable`), which
+/// `read` checks against changes.
+fn open(path: &Path) -> Result<(Connection, bool), String> {
     let uri = |immutable: bool| format!("file:{}?mode=ro{}", path.display(), if immutable { "&immutable=1" } else { "" });
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    // Zotero running holds a lock: then do not wait for it (rusqlite waits 5 s by default).
-    if wal > 0
-        && let Ok(connection) = Connection::open_with_flags(uri(false), flags)
+    if let Ok(connection) = Connection::open_with_flags(uri(false), flags)
+        // Readers of a write-ahead log never wait for writers; only Zotero's
+        // exclusive lock stops them, for as long as it runs: do not wait.
         && connection.busy_timeout(std::time::Duration::ZERO).is_ok()
         && connection.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).is_ok()
     {
-        return Ok(connection);
+        return Ok((connection, false));
     }
-    Connection::open_with_flags(uri(true), flags).map_err(|error| format!("{}: {error}", path.display()))
+    Connection::open_with_flags(uri(true), flags).map(|connection| (connection, true)).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Opens Zotero's database in `dir` and runs `read` on one consistent state
+/// of it. When the file is read as it is while Zotero writes to it, a read
+/// that saw the file change comes again, up to a few times.
+pub fn read<T>(dir: &Path, read: impl Fn(&Database) -> Result<T, String>) -> Result<T, String> {
+    let mut last = Err("Zotero's database keeps changing.".to_string());
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(40 * attempt));
+        }
+        // Read as it is, only the file itself counts: its log stays unread.
+        let main = || stamp(dir).into_iter().next().flatten();
+        let before = main();
+        let database = Database::open(dir)?;
+        if !database.immutable {
+            database.main.execute_batch("BEGIN").map_err(|error| error.to_string())?;
+            let result = read(&database);
+            database.main.execute_batch("COMMIT").ok();
+            return result;
+        }
+        last = read(&database);
+        if last.is_ok() && main() == before {
+            return last;
+        }
+    }
+    last
 }
 
 /// A Zotero collection, as both sources describe it.
@@ -118,13 +149,15 @@ pub fn note_text(html: &str) -> String {
 pub struct Database {
     main: Connection,
     full_text: Option<Connection>,
+    /// Read as the file is, without Zotero's latest writes and unchecked.
+    immutable: bool,
 }
 
 impl Database {
     pub fn open(dir: &Path) -> Result<Self, String> {
-        let main = open(&dir.join("zotero.sqlite"))?;
-        let full_text = dir.join("fulltext.sqlite").is_file().then(|| open(&dir.join("fulltext.sqlite")).ok()).flatten();
-        Ok(Self { main, full_text })
+        let (main, immutable) = open(&dir.join("zotero.sqlite"))?;
+        let full_text = dir.join("fulltext.sqlite").is_file().then(|| open(&dir.join("fulltext.sqlite")).ok()).flatten().map(|(connection, _)| connection);
+        Ok(Self { main, full_text, immutable })
     }
 
     /// Every citable item of every library, without the trash and feeds.
@@ -407,4 +440,156 @@ fn attachment_base(_dir: &Path) -> Option<PathBuf> {
         let prefs = std::fs::read_to_string(profile.path().join("prefs.js")).ok()?;
         prefs.lines().find_map(|line| line.trim().strip_prefix("user_pref(\"extensions.zotero.baseAttachmentPath\", ")?.strip_suffix(");").map(|text| PathBuf::from(text.trim_matches('"').replace("\\\\", "\\"))))
     })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A small database in Zotero's layout, with only the tables and
+    /// columns this add-on reads: My Library and the group "Lab Group".
+    pub fn fixture(dir: &Path) -> Connection {
+        std::fs::create_dir_all(dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("zotero.sqlite"));
+        let db = Connection::open(dir.join("zotero.sqlite")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL);
+             CREATE TABLE groups (groupID INTEGER PRIMARY KEY, libraryID INT NOT NULL UNIQUE, name TEXT NOT NULL);
+             CREATE TABLE itemTypesCombined (itemTypeID INT PRIMARY KEY, typeName TEXT NOT NULL);
+             CREATE TABLE fieldsCombined (fieldID INT PRIMARY KEY, fieldName TEXT NOT NULL);
+             CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);
+             CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT NOT NULL, dateAdded TEXT NOT NULL DEFAULT '2024-01-01 00:00:00', libraryID INT NOT NULL, key TEXT NOT NULL, version INT NOT NULL DEFAULT 0, UNIQUE (libraryID, key));
+             CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value UNIQUE);
+             CREATE TABLE itemData (itemID INT, fieldID INT, valueID, PRIMARY KEY (itemID, fieldID));
+             CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT, UNIQUE (lastName, firstName, fieldMode));
+             CREATE TABLE itemCreators (itemID INT NOT NULL, creatorID INT NOT NULL, creatorTypeID INT NOT NULL DEFAULT 1, orderIndex INT NOT NULL DEFAULT 0);
+             CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT NOT NULL, parentCollectionID INT, libraryID INT NOT NULL, key TEXT NOT NULL);
+             CREATE TABLE collectionItems (collectionID INT NOT NULL, itemID INT NOT NULL, PRIMARY KEY (collectionID, itemID));
+             CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+             CREATE TABLE deletedCollections (collectionID INTEGER PRIMARY KEY);
+             CREATE TABLE feedItems (itemID INTEGER PRIMARY KEY);
+             CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INT, linkMode INT, contentType TEXT, path TEXT);
+             CREATE TABLE itemNotes (itemID INTEGER PRIMARY KEY, parentItemID INT, note TEXT);
+             CREATE TABLE itemAnnotations (itemID INTEGER PRIMARY KEY, parentItemID INT NOT NULL, text TEXT, comment TEXT, color TEXT, pageLabel TEXT, sortIndex TEXT NOT NULL);
+             INSERT INTO libraries VALUES (1, 'user'), (2, 'group');
+             INSERT INTO groups VALUES (4711, 2, 'Lab Group');
+             INSERT INTO itemTypesCombined VALUES (1, 'journalArticle'), (2, 'book'), (3, 'note'), (4, 'attachment'), (5, 'annotation');
+             INSERT INTO fieldsCombined VALUES (1, 'title'), (2, 'date'), (3, 'DOI');
+             INSERT INTO creatorTypes VALUES (1, 'author');
+             INSERT INTO collections VALUES (1, 'Diss', NULL, 1, 'DISS0001'), (2, 'Kap 3', 1, 1, 'KAP30001'), (3, 'Shared', NULL, 2, 'SHARED01');",
+        )
+        .unwrap();
+        add_item(&db, 1, "MINE0001", "My own article", "Muster", Some(2));
+        add_item(&db, 2, "LAB00001", "A group's book", "Gruppe", Some(3));
+        db
+    }
+
+    /// One item with its title, a date, an author and maybe a collection,
+    /// in one transaction as Zotero writes it.
+    pub fn add_item(db: &Connection, library: i64, key: &str, title: &str, author: &str, collection: Option<i64>) -> i64 {
+        db.execute_batch("BEGIN").unwrap();
+        db.execute("INSERT INTO items (itemTypeID, libraryID, key) VALUES (1, ?1, ?2)", params![library, key]).unwrap();
+        let item = db.last_insert_rowid();
+        for (field, value) in [(1, title.to_string()), (2, "2024-03-00 March 2024".to_string())] {
+            db.execute("INSERT OR IGNORE INTO itemDataValues (value) VALUES (?1)", [&value]).unwrap();
+            db.execute("INSERT INTO itemData VALUES (?1, ?2, (SELECT valueID FROM itemDataValues WHERE value = ?3))", params![item, field, value]).unwrap();
+        }
+        db.execute("INSERT OR IGNORE INTO creators (firstName, lastName, fieldMode) VALUES ('Erika', ?1, 0)", [author]).unwrap();
+        db.execute("INSERT INTO itemCreators VALUES (?1, (SELECT creatorID FROM creators WHERE lastName = ?2), 1, 0)", params![item, author]).unwrap();
+        if let Some(collection) = collection {
+            db.execute("INSERT INTO collectionItems VALUES (?1, ?2)", params![collection, item]).unwrap();
+        }
+        db.execute_batch("COMMIT").unwrap();
+        item
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("editor-zotero-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn group_libraries_carry_their_id_and_name() {
+        let dir = scratch("groups");
+        let _db = fixture(&dir);
+        let database = Database::open(&dir).unwrap();
+        let items = database.items().unwrap();
+        let lab = items.iter().find(|item| item.key == "LAB00001").unwrap();
+        assert_eq!(lab.library_id(), "group:4711");
+        assert_eq!(lab.library.name, "Lab Group");
+        assert_eq!(lab.collections(), vec!["SHARED01"]);
+        let mine = items.iter().find(|item| item.key == "MINE0001").unwrap();
+        assert_eq!(mine.library_id(), "user");
+        assert_eq!(mine.field("title"), "My own article");
+        assert_eq!(mine.year(), "2024");
+
+        let collections = database.collections().unwrap();
+        let shared = collections.iter().find(|collection| collection.key == "SHARED01").unwrap();
+        assert_eq!(shared.library, "group:4711");
+        let names: HashMap<String, String> = [("group:4711".to_string(), "Lab Group".to_string())].into();
+        assert_eq!(crate::links::library_name("group:4711", &names), "Lab Group");
+        assert_eq!(crate::links::library_name("group:9", &HashMap::new()), "Group Library");
+        assert_eq!(crate::links::select_url("group:4711", Some("SHARED01")), "zotero://select/groups/4711/collections/SHARED01");
+        assert_eq!(database.details(&dir, "group:4711", "LAB00001").map(|details| details.notes.len()), Ok(0));
+        // A key that exists in another library is not this one.
+        assert!(database.details(&dir, "user", "LAB00001").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Zotero writes while the add-on reads: every read sees whole items,
+    /// never one without its title or author, and never fails.
+    #[test]
+    fn reads_while_zotero_writes_see_whole_items() {
+        for exclusive in [false, true] {
+            let dir = scratch(if exclusive { "busy-exclusive" } else { "busy" });
+            let db = fixture(&dir);
+            if exclusive {
+                // As Zotero runs by default: it keeps the database to itself.
+                db.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;").unwrap();
+            }
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writer = {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut written = 0;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        add_item(&db, 1, &format!("NEW{written:05}"), &format!("Title {written}"), &format!("Author{written}"), Some(1));
+                        db.execute("UPDATE itemDataValues SET value = value WHERE valueID = 1", []).unwrap();
+                        if written % 20 == 0 {
+                            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").ok();
+                        }
+                        written += 1;
+                        // Zotero writes when the user does something, not nonstop.
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    written
+                })
+            };
+            let (mut reads, mut failed) = (0, 0);
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_millis(1500) {
+                let items = match read(&dir, Database::items) {
+                    Ok(items) => items,
+                    // While Zotero holds the file, a read may give up; the app
+                    // keeps what it read before and tries again. It may never
+                    // return half a write.
+                    Err(_) if exclusive => {
+                        failed += 1;
+                        continue;
+                    }
+                    Err(error) => panic!("read failed: {error}"),
+                };
+                for item in &items {
+                    assert!(!item.field("title").is_empty(), "{} without its title (exclusive: {exclusive})", item.key);
+                    assert!(!item.creators("author").is_empty(), "{} without its author (exclusive: {exclusive})", item.key);
+                }
+                reads += 1;
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let written = writer.join().unwrap();
+            assert!(reads > 10 && written > 10 && failed <= reads, "reads {reads}, failed {failed}, writes {written}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
 }

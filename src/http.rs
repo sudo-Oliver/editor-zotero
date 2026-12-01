@@ -1,6 +1,6 @@
 //! Just enough HTTP/1.1 for Zotero's local API on this computer: GET with a
 //! few headers, plain TCP to 127.0.0.1, `Connection: close`. No TLS, no
-//! crates; the web API comes later with its own client.
+//! crates, and nothing that leaves this computer.
 
 use std::{
     io::{Read, Write},
