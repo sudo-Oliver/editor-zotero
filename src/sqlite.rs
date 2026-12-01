@@ -534,6 +534,21 @@ pub mod tests {
         assert_eq!(database.details(&dir, "group:4711", "LAB00001").map(|details| details.notes.len()), Ok(0));
         // A key that exists in another library is not this one.
         assert!(database.details(&dir, "user", "LAB00001").is_err());
+
+        // A .bib linked to the group's collection holds the group's work
+        // only, and My Library's link never takes it.
+        let group = crate::links::Link { path: "lab.bib".into(), library: "group:4711".into(), collection: Some("SHARED01".into()), subcollections: true };
+        let covered: Vec<String> = group.covers(&items, &collections).iter().map(|item| item.id()).collect();
+        assert_eq!(covered, ["group:4711:LAB00001"]);
+        assert_eq!(group.describe(&collections, &names), "Lab Group / Shared, with subcollections");
+        assert_eq!(group.name(&collections, &names), "Shared");
+        let mine = crate::links::Link { path: "mine.bib".into(), library: "user".into(), collection: None, subcollections: false };
+        assert!(mine.covers(&items, &collections).iter().all(|item| item.library_id() == "user"));
+        // The link survives a save and a load, as in a clone of the project.
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        crate::links::save(&project, &[group.clone()]).unwrap();
+        assert_eq!(crate::links::load(&project), [group]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

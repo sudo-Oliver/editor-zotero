@@ -82,6 +82,15 @@ impl Link {
             Some(key) => format!("{library} / {}{}", collection_path(key, &self.library, collections), if self.subcollections { ", with subcollections" } else { "" }),
         }
     }
+
+    /// Short, for a line with more to say: the collection's own name, or
+    /// the library's. The file's first line has the whole path.
+    pub fn name(&self, collections: &[Collection], names: &HashMap<String, String>) -> String {
+        match &self.collection {
+            None => library_name(&self.library, names),
+            Some(key) => collections.iter().find(|collection| collection.key == *key && collection.library == self.library).map(|collection| collection.name.clone()).unwrap_or_else(|| library_name(&self.library, names)),
+        }
+    }
 }
 
 /// `My Library`, or a group library's name as Zotero shows it.

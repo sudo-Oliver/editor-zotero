@@ -669,7 +669,7 @@ impl App {
         let Some(link) = self.links.iter().find(|link| link.path == path) else {
             return;
         };
-        let place = link.describe(&self.collections, &self.library_names);
+        let place = link.name(&self.collections, &self.library_names);
         let available = matches!(self.source, Source::Local { .. } | Source::Offline { .. });
         let (text, tone) = match self.link_states.get(path) {
             _ if !available => (format!("{place}: the Zotero library is not available on this computer."), Tone::Warning),
@@ -686,6 +686,10 @@ impl App {
             Some(LinkState { report: Some(report), .. }) if !report.changed_since_edit.is_empty() => (
                 format!("{place} \u{b7} {} entries \u{b7} changed in Zotero after your edit: {}", report.entries, report.changed_since_edit.join(", ")),
                 Tone::Warning,
+            ),
+            Some(LinkState { report: Some(report), .. }) if !report.elsewhere.is_empty() && !report.elsewhere_in.is_empty() => (
+                format!("{place} \u{b7} {} entries \u{b7} {} more in {}", report.entries, report.elsewhere.len(), report.elsewhere_in.join(", ")),
+                Tone::Info,
             ),
             Some(LinkState { report: Some(report), .. }) => (format!("{place} \u{b7} {} entries", report.entries), Tone::Info),
             _ => (format!("{place} \u{b7} syncing\u{2026}"), Tone::Info),
@@ -864,7 +868,7 @@ impl App {
                             card.push(Node::Alert { text: format!("Gone from Zotero but cited, so kept: {}.", report.kept_cited.join(", ")) });
                         }
                         if !report.elsewhere.is_empty() {
-                            card.push(text(format!("In another bibliography of the project already: {}.", report.elsewhere.join(", ")), true));
+                            card.push(text(elsewhere_note(report), true));
                         }
                     }
                     card.push(Node::Row { id: None, children: vec![button(&format!("sync:{}", link.path), "Sync now", false), button(&format!("unlink:{}", link.path), "Unlink", false)] });
@@ -893,6 +897,18 @@ impl App {
         }
         send(&AddonMessage::SetView { view: Node::Column { id: None, children } });
     }
+}
+
+/// Where the sources went that another bibliography of the project holds:
+/// a work lives in one file, so it is cited under the key it has there.
+fn elsewhere_note(report: &SyncReport) -> String {
+    let count = match report.elsewhere.len() {
+        1 => "1 source is".to_string(),
+        count => format!("{count} sources are"),
+    };
+    let place = if report.elsewhere_in.is_empty() { "another bibliography of the project".to_string() } else { report.elsewhere_in.join(", ") };
+    let keys = if report.elsewhere.len() <= 5 { format!(" ({})", report.elsewhere.join(", ")) } else { String::new() };
+    format!("{count} in {place} already{keys}, so not written here twice. Cite them under the keys there.")
 }
 
 #[cfg(test)]
