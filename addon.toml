@@ -1,10 +1,11 @@
 id = "editor-zotero"
 name = "Zotero"
-version = "0.1.0"
+version = "0.3.0"
 author = "Olli"
 description = "Cite from your Zotero library: search it in the citation menu, also in the text of your PDFs, keep a collection in step with a bibliography of the project, and open the PDF of a source. Works offline with Zotero on this computer; no account, and nothing leaves it."
 api = 2
-activation = "project"
+editor = ">=0.1.0"
+activation = ["contains:.editor/zotero.json", "citations"]
 program = "editor-zotero"
 icon = "icon.svg"
 permissions = ["read_project", "edit_documents", "citations"]

@@ -1,24 +1,44 @@
-# editor-zotero
+# Zotero
 
-A Zotero add-on for the Editor. It offers your Zotero library in the editor's
-citation menu and puts a source you pick into the project's own bibliography,
-without touching your citation style, your cite commands or the entries you
-have.
+Cite from your Zotero library while you write LaTeX or Typst. The add-on puts
+a source you pick into the project's own bibliography and never touches your
+citation style, your cite commands or the entries you have.
 
-- **Zotero need not run.** With Zotero closed it reads Zotero's database
-  read-only and without locks; while Zotero runs with "Allow other
-  applications on this computer to communicate with Zotero", it uses Zotero's
-  local API and sees changes at once.
-- **Full text.** A word that is only in a PDF finds the source, with the place
-  it was found (Zotero's own full-text index).
-- **Each work once.** The same work saved twice in Zotero is one row; a work
-  the project has already shows as the project's entry. Two publications with
-  different DOIs stay apart.
-- **Keys never change.** The menu shows the key a source will get, from the
-  project's `citation_key` schema in `.editor.toml`, or Zotero's own citation
-  key.
+## What it does
 
-## Build and install for development
+- **Your library in the citation menu.** Type `\cite{` (or `@` in Typst) and
+  search your whole library, also the text of your PDFs. A source the project
+  lacks is added to the `.bib` file before its key is cited.
+- **A bibliography that keeps in step.** File > New file > From Zotero links a
+  `.bib` file to your library, a group or a collection. Changes you make in
+  Zotero arrive in the file within seconds. The file stays yours: entries you
+  edited or deleted are left as you made them.
+- **Notes, highlights and the PDF.** The details of a source show its notes
+  and annotations in their Zotero colors, and open its PDF beside your own.
+- **Each work once.** The same work saved twice in Zotero shows once. Keys
+  never change once given.
+
+## What it needs
+
+Zotero 7 on this computer. Zotero need not run: when it is closed, the add-on
+reads its database without changing anything. When Zotero runs with "Allow
+other applications on this computer to communicate with Zotero" (Settings >
+Advanced), changes show at once.
+
+## Privacy
+
+No account and no internet. The add-on reads your Zotero data on this
+computer and nothing leaves it.
+
+## Moving a project to another computer
+
+The links live in the project (`.editor/zotero.json`), so a project in git
+keeps them. On a computer whose Zotero has not synced yet, the file stays as
+it is and says which sources are missing there.
+
+## For developers
+
+### Build and install for development
 
 ```sh
 ./scripts/dev-install.sh
@@ -27,7 +47,7 @@ have.
 Then run the editor with add-ons: `cargo run -p app --features addons` in the
 editor's repo, which must sit beside this one (`../Editor`).
 
-## Checks
+### Checks
 
 ```sh
 cargo test --release
