@@ -147,6 +147,7 @@ impl Item {
             detail.push_str(&year);
         }
         for part in [self.field("title"), self.field("publicationTitle")] {
+            let part = plain(part);
             let part = part.trim().trim_end_matches('.');
             if !part.is_empty() {
                 if !detail.is_empty() {
@@ -201,8 +202,8 @@ impl Item {
             push("institution", escape(self.field("university").or_else(self.field("institution"))));
             push("type", escape(self.field("thesisType").or_else(self.field("reportType"))));
         }
-        push("isbn", self.field("ISBN").to_string());
-        push("issn", self.field("ISSN").to_string());
+        push("isbn", first_number(self.field("ISBN")));
+        push("issn", first_number(self.field("ISSN")));
         push("doi", self.doi());
         push("url", self.field("url").to_string());
         push("urldate", self.field("accessDate").chars().take(10).collect());
@@ -311,10 +312,43 @@ pub fn protect(text: &str) -> String {
     out
 }
 
+/// The first of several numbers in one field. Zotero keeps the ISBNs of
+/// print and e-book together ("978-3-642-30514-6 978-3-642-30515-3"), and
+/// biber takes only one.
+pub fn first_number(text: &str) -> String {
+    text.split(|ch: char| ch.is_whitespace() || ch == ',' || ch == ';').find(|part| !part.is_empty()).unwrap_or("").to_string()
+}
+
+/// Zotero's rich text without its markup (`<i>`, `<b>`, `<sub>`, `<sup>`,
+/// `<span class="nocase">`) and without pictographs such as emoji, which
+/// pdfLaTeX cannot typeset: a title with one would break the build.
+pub fn plain(text: &str) -> String {
+    const TAGS: [&str; 10] = ["<i>", "</i>", "<b>", "</b>", "<sub>", "</sub>", "<sup>", "</sup>", "<span class=\"nocase\">", "</span>"];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    'outer: while let Some(ch) = rest.chars().next() {
+        if ch == '<' {
+            for tag in TAGS {
+                if rest.starts_with(tag) {
+                    rest = &rest[tag.len()..];
+                    continue 'outer;
+                }
+            }
+        }
+        rest = &rest[ch.len_utf8()..];
+        let pictograph = matches!(ch as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0xFE00..=0xFE0F | 0x200D | 0xE0020..=0xE007F);
+        if !pictograph {
+            out.push(ch);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// TeX's special characters made plain text, braces kept balanced.
 pub fn escape(text: &str) -> String {
+    let text = plain(text);
     let mut out = String::with_capacity(text.len());
-    for ch in text.trim().chars() {
+    for ch in text.chars() {
         match ch {
             '&' | '%' | '$' | '#' | '_' => {
                 out.push('\\');
@@ -354,6 +388,22 @@ mod tests {
         );
         assert_eq!(item.citation_key().as_deref(), Some("mueller2024data"));
         assert_eq!(item.detail(), "Müller et al. 2024. Data & Its Discontents: 50% of {DNA}. Journal of Things");
+    }
+
+    #[test]
+    fn only_the_first_isbn_goes_into_the_entry() {
+        assert_eq!(first_number("978-3-642-30514-6 978-3-642-30515-3"), "978-3-642-30514-6");
+        assert_eq!(first_number("2059-5891, 2059-5905"), "2059-5891");
+        assert_eq!(first_number(""), "");
+    }
+
+    #[test]
+    fn rich_text_and_emoji_never_reach_the_bibliography() {
+        assert_eq!(escape("Can Language Models Be Too Big? \u{1F99C}"), "Can Language Models Be Too Big?");
+        assert_eq!(escape("<i>Review</i>: Knowledge Management"), "Review: Knowledge Management");
+        assert_eq!(escape("H<sub>2</sub>O and <span class=\"nocase\">iPhone</span>"), "H2O and iPhone");
+        assert_eq!(escape("a < b"), "a < b");
+        assert_eq!(escape("Müller \u{2764}\u{FE0F} Kim"), "Müller Kim");
     }
 
     #[test]

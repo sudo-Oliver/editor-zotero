@@ -16,7 +16,7 @@ fn identities(item: &Item) -> Vec<String> {
     if !doi.is_empty() {
         out.push(format!("doi:{doi}"));
     }
-    let isbn: String = item.field("ISBN").chars().filter(|ch| ch.is_ascii_digit() || *ch == 'X').take(13).collect();
+    let isbn: String = crate::item::first_number(item.field("ISBN")).chars().filter(|ch| ch.is_ascii_digit() || *ch == 'X').take(13).collect();
     if isbn.len() >= 10 {
         out.push(format!("isbn:{isbn}"));
     }

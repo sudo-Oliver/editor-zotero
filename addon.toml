@@ -1,6 +1,6 @@
 id = "editor-zotero"
 name = "Zotero"
-version = "0.3.0"
+version = "0.3.1"
 author = "Olli"
 description = "Cite from your Zotero library: search it in the citation menu, also in the text of your PDFs, keep a collection in step with a bibliography of the project, and open the PDF of a source. Works offline with Zotero on this computer; no account, and nothing leaves it."
 api = 2
