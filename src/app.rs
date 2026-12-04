@@ -835,7 +835,7 @@ impl App {
                 children.push(Node::Divider);
                 children.push(text("Bibliographies kept in step with Zotero", false));
                 if self.links.is_empty() {
-                    children.push(text("None yet. Like Overleaf's linked file, but it updates by itself and keeps your edits.", true));
+                    children.push(text("None yet. A linked file updates by itself and keeps your edits.", true));
                 }
                 for link in &self.links {
                     let state = self.link_states.get(&link.path);
