@@ -34,7 +34,17 @@ fn main() {
     loop {
         match incoming.recv_timeout(app.poll_interval()) {
             Ok(message) => {
-                app.handle(message);
+                // While the user types, only the last query counts: older
+                // ones still waiting are dropped before they cost a search.
+                let mut batch = vec![message];
+                batch.extend(incoming.try_iter());
+                let last_query = batch.iter().rposition(|message| matches!(message, addon_api::HostMessage::CitationQuery { .. }));
+                for (index, message) in batch.into_iter().enumerate() {
+                    if matches!(message, addon_api::HostMessage::CitationQuery { .. }) && Some(index) != last_query {
+                        continue;
+                    }
+                    app.handle(message);
+                }
                 // Busy typing must not hold off the look at Zotero.
                 if app.poll_due() {
                     app.poll();
@@ -111,6 +121,34 @@ mod real_library {
 
 #[cfg(test)]
 mod real_duplicates {
+    /// An update after dropping and aging some items reads what a full read does.
+    #[test]
+    #[ignore]
+    fn an_update_equals_a_full_read() {
+        use crate::local;
+        let (full, version) = local::all_items().expect("Zotero runs with its local API");
+        let mut items = full.clone();
+        let dropped = items.len() / 3;
+        items.truncate(items.len() - dropped);
+        for item in items.iter_mut().take(5) {
+            item.version = 0;
+            item.data["title"] = serde_json::json!("stale");
+        }
+        let mut skipped = std::collections::HashMap::new();
+        let start = std::time::Instant::now();
+        assert_eq!(local::update(&mut items, &mut skipped).unwrap(), version);
+        println!("update of {} items: {:?}", dropped + 5, start.elapsed());
+        let start = std::time::Instant::now();
+        local::update(&mut items, &mut skipped).unwrap();
+        println!("update without change: {:?}", start.elapsed());
+        let ids = |list: &[crate::item::Item]| {
+            let mut out: Vec<(String, String)> = list.iter().map(|item| (item.id(), item.field("title").to_string())).collect();
+            out.sort();
+            out
+        };
+        assert_eq!(ids(&items), ids(&full));
+    }
+
     #[test]
     #[ignore]
     fn duplicates_in_the_library() {

@@ -46,13 +46,38 @@ pub fn stamp(dir: &Path) -> Vec<Option<(SystemTime, u64)>> {
         .collect()
 }
 
+/// `file:///…` for SQLite: `?`, `#` and `%` in a folder name would end or
+/// change the path, Windows paths need `/` and lose `\\?\`, a network share
+/// keeps its two slashes.
+fn file_uri(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = text.strip_prefix("//?/UNC/") {
+        text = format!("//{rest}");
+    } else if let Some(rest) = text.strip_prefix("//?/") {
+        text = rest.to_string();
+    }
+    let mut out = String::from("file://");
+    if text.as_bytes().get(1) == Some(&b':') {
+        out.push('/');
+    }
+    for ch in text.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Opens without ever writing or blocking Zotero. A normal read-only
 /// connection sees Zotero's latest writes, and a read in one transaction is
 /// one consistent snapshot. Zotero by default keeps its database to itself
 /// while it runs; then the file is read as it is (`immutable`), which
 /// `read` checks against changes.
 fn open(path: &Path) -> Result<(Connection, bool), String> {
-    let uri = |immutable: bool| format!("file:{}?mode=ro{}", path.display(), if immutable { "&immutable=1" } else { "" });
+    let uri = |immutable: bool| format!("{}?mode=ro{}", file_uri(path), if immutable { "&immutable=1" } else { "" });
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if let Ok(connection) = Connection::open_with_flags(uri(false), flags)
         // Readers of a write-ahead log never wait for writers; only Zotero's
@@ -182,7 +207,7 @@ impl Database {
                 let mut data = Map::new();
                 data.insert("key".into(), json!(row.get::<_, String>(1)?));
                 data.insert("itemType".into(), json!(row.get::<_, String>(3)?));
-                data.insert("dateAdded".into(), json!(row.get::<_, String>(6)?));
+                data.insert("dateAdded".into(), json!(row.get::<_, Option<String>>(6)?.unwrap_or_default()));
                 let library = Library { kind: row.get(5)?, id: row.get::<_, i64>(4)? as u64, name: row.get(7)? };
                 Ok((id, Item { key: row.get(1)?, version: row.get::<_, i64>(2)? as u64, library, data: Value::Object(data), ..Item::default() }))
             })
@@ -231,7 +256,9 @@ impl Database {
             let Some(&index) = position.get(&row.get::<_, i64>(0).map_err(error)?) else {
                 continue;
             };
-            let (kind, first, last, single): (String, String, String, i64) = (row.get(1).map_err(error)?, row.get(2).map_err(error)?, row.get(3).map_err(error)?, row.get(4).map_err(error)?);
+            // Names can be NULL in an old or repaired database.
+            let name = |at: usize| row.get::<_, Option<String>>(at).map(Option::unwrap_or_default);
+            let (kind, first, last, single): (String, String, String, i64) = (name(1).map_err(error)?, name(2).map_err(error)?, name(3).map_err(error)?, row.get::<_, Option<i64>>(4).map_err(error)?.unwrap_or(0));
             let creator = if single == 1 { json!({ "creatorType": kind, "name": last }) } else { json!({ "creatorType": kind, "firstName": first, "lastName": last }) };
             let data = &mut items[index].1.data;
             match data.get_mut("creators").and_then(Value::as_array_mut) {
@@ -446,6 +473,15 @@ fn attachment_base(_dir: &Path) -> Option<PathBuf> {
 pub mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn database_paths_become_sqlite_uris() {
+        assert_eq!(file_uri(Path::new("/Users/me/Zotero #1/a?b%/zotero.sqlite")), "file:///Users/me/Zotero %231/a%3Fb%25/zotero.sqlite");
+        assert_eq!(file_uri(Path::new(r"C:\Users\me\Zotero\zotero.sqlite")), "file:///C:/Users/me/Zotero/zotero.sqlite");
+        assert_eq!(file_uri(Path::new(r"\\?\C:\Users\me\zotero.sqlite")), "file:///C:/Users/me/zotero.sqlite");
+        assert_eq!(file_uri(Path::new(r"\\server\share\zotero.sqlite")), "file:////server/share/zotero.sqlite");
+        assert_eq!(file_uri(Path::new(r"\\?\UNC\server\share\zotero.sqlite")), "file:////server/share/zotero.sqlite");
+    }
 
     /// A small database in Zotero's layout, with only the tables and
     /// columns this add-on reads: My Library and the group "Lab Group".

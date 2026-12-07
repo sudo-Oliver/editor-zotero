@@ -64,14 +64,17 @@ impl Item {
 
     /// The key Zotero keeps for citing, from its own field or from
     /// `Citation Key: …` in Extra, as Better BibTeX and older setups write it.
+    /// A key BibTeX cannot read (space, comma, brace, `%`, `#`, quote) is
+    /// none: the editor makes one instead.
     pub fn citation_key(&self) -> Option<String> {
+        let valid = |key: &str| !key.is_empty() && !key.contains(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '{' | '}' | '%' | '#' | '"' | '\\' | '~' | '(' | ')' | '='));
         let own = self.field("citationKey").trim();
         if !own.is_empty() {
-            return Some(own.to_string());
+            return valid(own).then(|| own.to_string());
         }
         self.field("extra").lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
-            (name.trim().eq_ignore_ascii_case("citation key")).then(|| value.trim().to_string()).filter(|key| !key.is_empty() && !key.contains(char::is_whitespace))
+            (name.trim().eq_ignore_ascii_case("citation key")).then(|| value.trim().to_string()).filter(|key| valid(key))
         })
     }
 
@@ -133,7 +136,8 @@ impl Item {
         let parsed = self.meta.get("parsedDate").and_then(Value::as_str).unwrap_or("");
         let source = if parsed.is_empty() { self.field("date") } else { parsed };
         let year: String = source.chars().skip_while(|ch| !ch.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
-        if year.len() == 4 { year } else { String::new() }
+        // Zotero writes `0000` for a date without a year.
+        if year.len() == 4 && year != "0000" { year } else { String::new() }
     }
 
     /// `Kim 2020. Data and Its Discontents. Journal`, beside the key in the picker.
@@ -252,10 +256,11 @@ fn entry_type(kind: &str, thesis: &str) -> &'static str {
 fn date(text: &str) -> String {
     let parts: Vec<&str> = text.split('-').filter(|part| part.chars().all(|ch| ch.is_ascii_digit()) && !part.is_empty() && *part != "00").collect();
     match parts.as_slice() {
+        [year, ..] if *year == "0000" => String::new(),
         [year, rest @ ..] if year.len() == 4 => std::iter::once(*year).chain(rest.iter().take(2).copied()).collect::<Vec<_>>().join("-"),
         _ => {
             let year: String = text.chars().skip_while(|ch| !ch.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
-            if year.len() == 4 { year } else { String::new() }
+            if year.len() == 4 && year != "0000" { year } else { String::new() }
         }
     }
 }
@@ -300,11 +305,19 @@ pub fn protect(text: &str) -> String {
         }
         word.clear();
     };
+    // Inside braces or math the case is safe already.
+    let (mut depth, mut math) = (0usize, false);
     for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '\\' {
+        if (ch.is_alphanumeric() || ch == '\\') && depth == 0 && !math {
             word.push(ch);
         } else {
             flush(&mut word, &mut out);
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                '$' if !out.ends_with('\\') => math = !math,
+                _ => {}
+            }
             out.push(ch);
         }
     }
@@ -344,17 +357,53 @@ pub fn plain(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// TeX's special characters made plain text, braces kept balanced.
+/// Zotero's "no case change" span, kept as braces that protect its case.
+const NOCASE: &str = "<span class=\"nocase\">";
+const NOCASE_OPEN: char = '\u{E000}';
+const NOCASE_CLOSE: char = '\u{E001}';
+
+/// TeX's special characters made plain text, braces kept balanced. Math
+/// such as `$\alpha$` stays math; Zotero's nocase spans become `{...}`.
 pub fn escape(text: &str) -> String {
-    let text = plain(text);
+    // Mark nocase spans with private characters, which `plain` keeps.
+    let mut marked = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(NOCASE) {
+        marked.push_str(&rest[..at]);
+        let inner = &rest[at + NOCASE.len()..];
+        let end = inner.find("</span>").unwrap_or(inner.len());
+        marked.push(NOCASE_OPEN);
+        marked.push_str(&inner[..end]);
+        marked.push(NOCASE_CLOSE);
+        rest = inner.get(end + "</span>".len()..).unwrap_or("");
+    }
+    marked.push_str(rest);
+    let text = plain(&marked);
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    let mut at = 0;
+    while at < chars.len() {
+        let ch = chars[at];
+        at += 1;
         match ch {
-            '&' | '%' | '$' | '#' | '_' => {
+            '$' => match math_end(&chars, at) {
+                Some(end) => {
+                    out.push('$');
+                    out.extend(&chars[at..end]);
+                    out.push('$');
+                    at = end + 1;
+                }
+                None => out.push_str("\\$"),
+            },
+            '&' | '%' | '#' | '_' => {
                 out.push('\\');
                 out.push(ch);
             }
             '{' | '}' => {}
+            // An empty span says nothing.
+            NOCASE_OPEN if chars.get(at) == Some(&NOCASE_CLOSE) => at += 1,
+            NOCASE_OPEN => out.push('{'),
+            NOCASE_CLOSE => out.push('}'),
             '\\' => out.push_str("\\textbackslash{}"),
             '~' => out.push_str("\\textasciitilde{}"),
             '^' => out.push_str("\\textasciicircum{}"),
@@ -363,6 +412,29 @@ pub fn escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// Where the math that starts at `start` (after a `$`) ends: only clear
+/// math with a command, `^` or `_`, braces balanced, so that "$5 and $10"
+/// stays text.
+fn math_end(chars: &[char], start: usize) -> Option<usize> {
+    let end = start + chars[start..].iter().position(|ch| *ch == '$')?;
+    let inner = &chars[start..end];
+    let mut depth = 0i32;
+    for &ch in inner {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            '%' | NOCASE_OPEN | NOCASE_CLOSE => return None,
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    let clear = inner.iter().any(|ch| matches!(ch, '\\' | '^' | '_'));
+    let tight = inner.first().is_some_and(|ch| !ch.is_whitespace()) && inner.last().is_some_and(|ch| !ch.is_whitespace());
+    (depth == 0 && clear && tight).then_some(end)
 }
 
 #[cfg(test)]
@@ -401,7 +473,7 @@ mod tests {
     fn rich_text_and_emoji_never_reach_the_bibliography() {
         assert_eq!(escape("Can Language Models Be Too Big? \u{1F99C}"), "Can Language Models Be Too Big?");
         assert_eq!(escape("<i>Review</i>: Knowledge Management"), "Review: Knowledge Management");
-        assert_eq!(escape("H<sub>2</sub>O and <span class=\"nocase\">iPhone</span>"), "H2O and iPhone");
+        assert_eq!(escape("H<sub>2</sub>O and <span class=\"nocase\">iPhone</span>"), "H2O and {iPhone}");
         assert_eq!(escape("a < b"), "a < b");
         assert_eq!(escape("Müller \u{2764}\u{FE0F} Kim"), "Müller Kim");
     }
@@ -410,6 +482,30 @@ mod tests {
     fn titles_keep_the_case_of_acronyms_and_brands() {
         assert_eq!(protect("LLM experimentation with GraphRAG on the iPhone and A Model"), "{LLM} experimentation with {GraphRAG} on the {iPhone} and A Model");
         assert_eq!(protect("50\\% of DNA"), "50\\% of {DNA}");
+    }
+
+    #[test]
+    fn math_stays_math_and_nocase_keeps_its_case() {
+        assert_eq!(escape("The $\\alpha$-helix and $H_2O$"), "The $\\alpha$-helix and $H_2O$");
+        assert_eq!(escape("Costs $5 and $10"), "Costs \\$5 and \\$10");
+        assert_eq!(escape("Odd $x^{2$ end"), "Odd \\$x\\textasciicircum{}2\\$ end");
+        assert_eq!(escape("a\\b"), "a\\textbackslash{}b");
+        assert_eq!(protect(&escape("A <span class=\"nocase\">pH</span> test of $\\mathrm{NaCl}$")), "A {pH} test of $\\mathrm{NaCl}$");
+        assert_eq!(escape("<span class=\"nocase\"></span>x"), "x");
+    }
+
+    #[test]
+    fn a_key_bibtex_cannot_read_is_no_key() {
+        assert_eq!(item(r#"{"data":{"itemType":"book","citationKey":"kim 2020"}}"#).citation_key(), None);
+        assert_eq!(item(r#"{"data":{"itemType":"book","citationKey":"kim,2020"}}"#).citation_key(), None);
+        assert_eq!(item(r#"{"data":{"itemType":"book","extra":"Citation Key: a{b}"}}"#).citation_key(), None);
+        assert_eq!(item(r#"{"data":{"itemType":"book","citationKey":"kim:2020-a_b"}}"#).citation_key().as_deref(), Some("kim:2020-a_b"));
+    }
+
+    #[test]
+    fn a_year_of_zeros_is_no_year() {
+        assert_eq!(item(r#"{"meta":{"parsedDate":"0000"},"data":{"itemType":"book","date":"0000-00-00 n.d."}}"#).year(), "");
+        assert_eq!(date("0000"), "");
     }
 
     #[test]

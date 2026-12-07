@@ -21,6 +21,8 @@ pub enum Unavailable {
     /// Zotero runs, but "Allow other applications on this computer to
     /// communicate with Zotero" is off.
     Disabled,
+    /// Zotero 6, which has no local API: its database is read instead.
+    Old,
     Failed(String),
 }
 
@@ -29,7 +31,9 @@ pub fn check() -> Result<(), Unavailable> {
     match http::get(PORT, "/api/", &[("Zotero-API-Version", "3")], QUICK) {
         Err(_) => Err(Unavailable::NotRunning),
         Ok(response) if response.status == 200 => Ok(()),
-        Ok(response) if response.status == 403 || response.status == 404 => Err(Unavailable::Disabled),
+        // Zotero 7 with the setting off says 403; Zotero 6 knows no `/api/`.
+        Ok(response) if response.status == 403 => Err(Unavailable::Disabled),
+        Ok(response) if response.status == 404 => Err(Unavailable::Old),
         Ok(response) => Err(Unavailable::Failed(format!("Zotero answered {}: {}", response.status, response.text().trim()))),
     }
 }
@@ -53,8 +57,9 @@ fn pages(path: &str) -> Result<(Vec<serde_json::Value>, u64), String> {
         let page: Vec<serde_json::Value> = serde_json::from_slice(&response.body).map_err(|error| format!("Zotero sent what this add-on cannot read: {error}"))?;
         let count = page.len();
         all.extend(page);
-        let total: usize = response.header("Total-Results").and_then(|value| value.parse().ok()).unwrap_or(0);
-        if count < PAGE || all.len() >= total {
+        // Without a total, pages come until one is short.
+        let total: Option<usize> = response.header("Total-Results").and_then(|value| value.parse().ok());
+        if count < PAGE || total.is_some_and(|total| all.len() >= total) {
             return Ok((all, version));
         }
     }
@@ -88,12 +93,52 @@ pub fn all_items() -> Result<(Vec<Item>, u64), String> {
     for (path, _) in libraries()? {
         let (page, version) = pages(&format!("{path}/items/top"))?;
         versions += version;
-        for value in page {
-            items.push(serde_json::from_value::<Item>(value).map_err(|error| format!("Zotero sent items this add-on cannot read: {error}"))?);
-        }
+        // One odd item never hides the library.
+        items.extend(page.into_iter().filter_map(|value| serde_json::from_value::<Item>(value).ok()));
     }
     items.retain(Item::citable);
     Ok((items, versions))
+}
+
+/// Brings `items` up to date with only what changed: one small request per
+/// library for every item's version, then the changed items, 50 at a time.
+/// `skipped` remembers notes and the like by version, so they are not
+/// fetched again. Gives the sum of the libraries' versions.
+pub fn update(items: &mut Vec<Item>, skipped: &mut std::collections::HashMap<String, u64>) -> Result<u64, String> {
+    use std::collections::{HashMap, HashSet};
+    let mut versions = 0;
+    let mut wanted_ids: HashSet<String> = HashSet::new();
+    let mut fetched = Vec::new();
+    for (path, library) in libraries()? {
+        let response = get_json(&format!("{path}/items/top?format=versions"))?;
+        versions += response.header("Last-Modified-Version").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+        let wanted: HashMap<String, u64> = serde_json::from_slice(&response.body).map_err(|error| format!("Zotero sent what this add-on cannot read: {error}"))?;
+        let have: HashMap<String, u64> = items.iter().filter(|item| item.library_id() == library).map(|item| (item.key.clone(), item.version)).collect();
+        let changed: Vec<&String> = wanted
+            .iter()
+            .filter(|(key, version)| have.get(*key) != Some(*version) && skipped.get(&format!("{library}:{key}")) != Some(*version))
+            .map(|(key, _)| key)
+            .collect();
+        for chunk in changed.chunks(50) {
+            let keys = chunk.iter().map(|key| key.as_str()).collect::<Vec<_>>().join(",");
+            let (page, _) = pages(&format!("{path}/items?itemKey={keys}"))?;
+            for value in page {
+                let Ok(item) = serde_json::from_value::<Item>(value) else { continue };
+                if item.citable() {
+                    fetched.push(item);
+                } else {
+                    skipped.insert(item.id(), item.version);
+                }
+            }
+        }
+        wanted_ids.extend(wanted.keys().map(|key| format!("{library}:{key}")));
+    }
+    let replaced: HashSet<String> = fetched.iter().map(Item::id).collect();
+    // Gone from Zotero or the trash, or fetched anew.
+    items.retain(|item| wanted_ids.contains(&item.id()) && !replaced.contains(&item.id()));
+    skipped.retain(|id, _| wanted_ids.contains(id));
+    items.extend(fetched);
+    Ok(versions)
 }
 
 pub fn collections() -> Result<Vec<crate::sqlite::Collection>, String> {

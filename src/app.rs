@@ -1,5 +1,5 @@
 //! The add-on's state and what it does: the library in the citation menu,
-//! bibliographies kept in step with Zotero, notes and highlights for a
+//! bibliographies linked to Zotero, notes and highlights for a
 //! source, and its PDF.
 
 use std::{
@@ -28,8 +28,8 @@ enum Source {
     /// Zotero on this computer, through its local API while it runs.
     Local { version: u64 },
     /// Zotero's database, read directly: Zotero is closed, or runs without
-    /// its API, which `api_off` tells.
-    Offline { stamp: Vec<Option<(SystemTime, u64)>>, api_off: bool },
+    /// its API, which `api` tells.
+    Offline { stamp: Vec<Option<(SystemTime, u64)>>, api: Unavailable },
     Unavailable(Unavailable),
     /// The editor lacks what this add-on needs.
     OldEditor,
@@ -65,6 +65,8 @@ struct Dialog {
 /// one small request or a look at file times.
 pub const LINKED_POLL: Duration = Duration::from_secs(3);
 pub const IDLE_POLL: Duration = Duration::from_secs(60);
+/// How often a link that could not sync tries again without a save.
+const RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct App {
@@ -96,6 +98,10 @@ pub struct App {
     /// The line the editor shows above each linked bibliography, as last sent.
     banners: HashMap<String, FileBanner>,
     last_poll: Option<Instant>,
+    /// When links that could not sync last tried again.
+    last_retry: Option<Instant>,
+    /// Notes and other items the local API lists but nobody cites, by version.
+    skipped: HashMap<String, u64>,
 }
 
 /// How many full-text hits a query gets, and how many of them a snippet.
@@ -162,7 +168,8 @@ fn sources_in(text: &str) -> HashMap<String, String> {
 impl App {
     /// How long the main loop may wait before `poll`.
     pub fn poll_interval(&self) -> Duration {
-        if self.links.is_empty() { IDLE_POLL } else { LINKED_POLL }
+        // Without a library, looking for one each minute is enough.
+        if self.links.is_empty() || matches!(self.source, Source::Unavailable(_)) { IDLE_POLL } else { LINKED_POLL }
     }
 
     fn has(&self, feature: &str) -> bool {
@@ -230,13 +237,18 @@ impl App {
             },
             // A key the user's own bibliography takes or gives back moves
             // between it and the linked ones, so each link syncs again.
-            HostMessage::Saved { path } if path.ends_with(".bib") && !self.links.iter().any(|link| link.path == path) => {
+            // Windows paths come with `\`; links keep `/`.
+            HostMessage::Saved { path } if path.ends_with(".bib") && !self.links.iter().any(|link| link.path == path.replace('\\', "/")) => {
                 for link in self.links.clone() {
                     self.sync(&link);
                 }
                 self.poll();
             }
-            HostMessage::Saved { .. } | HostMessage::ProjectOpened { .. } => self.poll(),
+            HostMessage::Saved { .. } | HostMessage::ProjectOpened { .. } => {
+                // A save can be what a waiting link needed.
+                self.last_retry = None;
+                self.poll();
+            }
             _ => {}
         }
     }
@@ -320,8 +332,20 @@ impl App {
         }
         self.data_dir = crate::sqlite::data_dir();
         let api = local::check();
+        // Read through Zotero before: only what changed since, a few small
+        // requests instead of the whole library.
+        let known = matches!(self.source, Source::Local { .. }) && !self.items.is_empty();
         let through_api = api.clone().and_then(|()| {
-            let (items, version) = local::all_items().map_err(Unavailable::Failed)?;
+            let (items, version) = if known {
+                let mut items = std::mem::take(&mut self.items);
+                let result = local::update(&mut items, &mut self.skipped);
+                match result {
+                    Ok(version) => (items, version),
+                    Err(_) => local::all_items().map_err(Unavailable::Failed)?,
+                }
+            } else {
+                local::all_items().map_err(Unavailable::Failed)?
+            };
             let collections = local::collections().map_err(Unavailable::Failed)?;
             Ok((items, collections, version))
         });
@@ -341,7 +365,7 @@ impl App {
                     Some(Ok((stamp, (items, collections)))) => {
                         self.items = items;
                         self.collections = collections;
-                        Source::Offline { stamp, api_off: api == Err(Unavailable::Disabled) }
+                        Source::Offline { stamp, api: api.clone().err().unwrap_or(Unavailable::NotRunning) }
                     }
                     // A read that failed while Zotero writes keeps what was
                     // read before; the next poll tries again.
@@ -386,7 +410,12 @@ impl App {
         }
         // A sync the editor could not do yet, such as while it still reads
         // the bibliography or the file has unsaved changes, comes again.
-        let waiting: Vec<Link> = self.links.iter().filter(|link| self.link_states.get(&link.path).is_some_and(|state| state.error.is_some())).cloned().collect();
+        // Not every 3 s: after a save, else twice a minute.
+        let retry = self.last_retry.is_none_or(|last| last.elapsed() >= RETRY);
+        let waiting: Vec<Link> = if retry { self.links.iter().filter(|link| self.link_states.get(&link.path).is_some_and(|state| state.error.is_some())).cloned().collect() } else { Vec::new() };
+        if !waiting.is_empty() {
+            self.last_retry = Some(Instant::now());
+        }
         if matches!(self.source, Source::Local { .. } | Source::Offline { .. }) {
             for link in &waiting {
                 self.sync(link);
@@ -409,20 +438,26 @@ impl App {
         }
     }
 
-    /// A linked file the user deleted or renamed after it was written once
-    /// (the editor keeps its sync state as `.editor/managed/<path>.json`)
-    /// stays gone, and its link and banner go with it.
+    /// A linked file that was written once and is gone now, as after a git
+    /// branch switch or with a cloud folder offline. The link stays and the
+    /// file is not made again: it fills once the file is back. Only Unlink
+    /// ends a link.
     fn deleted(&mut self, link: &Link) -> bool {
         let Some(project) = &self.project else {
             return false;
         };
         let state = project.join(".editor/managed").join(format!("{}.json", link.path.replace(['/', '\\'], "_")));
-        if project.join(&link.path).exists() || !state.exists() {
-            return false;
+        let missing = !project.join(&link.path).exists() && state.exists();
+        let entry = self.link_states.entry(link.path.clone()).or_default();
+        let note = format!("{} is missing. The link stays, and the file fills again when it is back.", link.path);
+        if missing && entry.error.as_deref() != Some(note.as_str()) {
+            entry.error = Some(note);
+            self.show();
+        } else if !missing && entry.error.as_deref() == Some(note.as_str()) {
+            // Back, as after switching the git branch back: fill it now.
+            self.last_retry = None;
         }
-        std::fs::remove_file(&state).ok();
-        self.clicked(&format!("unlink:{}", link.path));
-        true
+        missing
     }
 
     /// Whether the main loop should poll now, also while messages keep coming.
@@ -468,8 +503,8 @@ impl App {
         if !self.full_texts.contains_key(attachment) {
             let cached = self.data_dir.as_deref().and_then(|dir| std::fs::read_to_string(dir.join("storage").join(attachment).join(".zotero-ft-cache")).ok());
             let text = cached.or_else(|| local::full_text(attachment).ok().flatten()).unwrap_or_default();
-            // A few hundred PDFs of text at most; drop all when it grows.
-            if self.full_texts.len() > 200 {
+            // Books are megabytes of text: drop all past 32 MB.
+            if self.full_texts.values().map(String::len).sum::<usize>() + text.len() > 32 << 20 {
                 self.full_texts.clear();
             }
             self.full_texts.insert(attachment.to_string(), text);
@@ -657,7 +692,7 @@ impl App {
                 ManagedEntry { id: format!("zotero:{}", item.id()), bibtex: item.biblatex(&key), keep_key, doi: item.doi(), title: item.field("title").to_string(), year: item.year() }
             })
             .collect();
-        let note = format!("Kept in step with Zotero ({}). Edit entries here as you like: an entry you change is never overwritten.", link.describe(&self.collections, &self.library_names));
+        let note = format!("Linked to Zotero ({}). Edit entries here as you like: an entry you change is never overwritten.", link.describe(&self.collections, &self.library_names));
         self.request(Request::SyncManagedBib { path: link.path.clone(), note, entries }, Pending::Sync(link.path.clone()));
     }
 
@@ -762,7 +797,7 @@ impl App {
             Node::Input { id: "name".to_string(), placeholder: "references.bib".to_string(), value: "references.bib".to_string(), multiline: false },
             text("From", true),
             Node::Dropdown { id: "source".to_string(), options, selected: dialog.choice },
-            Node::Check { id: "subcollections".to_string(), label: "With the collections inside it".to_string(), checked: dialog.subcollections, indent: 0 },
+            Node::Check { id: "subcollections".to_string(), label: "Include subcollections".to_string(), checked: dialog.subcollections, indent: 0 },
             Node::Check { id: "declare".to_string(), label: "Add it to the document's bibliography".to_string(), checked: dialog.declare, indent: 0 },
         ];
         if let Some(error) = &dialog.error {
@@ -819,23 +854,30 @@ impl App {
                     _ => "Read from Zotero's library on this computer; Zotero need not run.",
                 };
                 children.push(text(format!("{how} {} sources are in the citation menu.", self.offered.values().collect::<HashSet<_>>().len()), false));
-                if let Source::Offline { api_off: true, .. } = self.source {
-                    children.push(Node::Markdown {
+                match &self.source {
+                    Source::Offline { api: Unavailable::Disabled, .. } => children.push(Node::Markdown {
                         id: None,
-                        text: "Zotero runs, so changes made there show here only after it saves them. For changes at once, turn on **Settings > Advanced > Allow other applications on this computer to communicate with Zotero**.".to_string(),
-                    });
+                        text: "Changes you make in Zotero show here a few seconds after Zotero saves them. To see them at once, turn on **Allow other applications on this computer to communicate with Zotero** in Zotero under **Settings > Advanced > General**.".to_string(),
+                    }),
+                    Source::Offline { api: Unavailable::Old, .. } => children.push(text("Zotero 6 shows its changes here a few seconds after it saves them. Zotero 7 or later shows them at once.", true)),
+                    _ => {}
                 }
                 children.push(Node::Markdown {
                     id: None,
-                    text: "Type `\\cite{` or `@` and search, also for words in your PDFs. A source you pick goes into the project's bibliography first. Your citation style, your cite commands and the entries you have stay as they are.".to_string(),
+                    text: "**How it works**\n\n\
+                           1. Type `\\cite{` in LaTeX or `@` in Typst and search your Zotero library by author, title, year, or words inside your PDFs.\n\
+                           2. Pick a source: it goes into your bibliography (`.bib`) first, then gets cited. Your citation style and your own entries stay as they are.\n\
+                           3. Want a whole collection as a file? **New .bib from Zotero** links one, and it follows Zotero by itself.\n\n\
+                           Hover a citation, or look at a source in the menu, to see your notes and highlights from Zotero and open its PDF. \
+                           Zotero need not be running.".to_string(),
                 });
                 if let Some(key) = &self.last_cited {
                     children.push(text(format!("Last cited: {key}"), true));
                 }
                 children.push(Node::Divider);
-                children.push(text("Bibliographies kept in step with Zotero", false));
+                children.push(text("Linked to Zotero", false));
                 if self.links.is_empty() {
-                    children.push(text("None yet. A linked file updates by itself and keeps your edits.", true));
+                    children.push(text("No linked .bib yet. A linked file follows Zotero by itself and keeps the edits you make in it.", true));
                 }
                 for link in &self.links {
                     let state = self.link_states.get(&link.path);
@@ -890,9 +932,15 @@ impl App {
                 });
                 children.push(button("reload", "Try again", true));
             }
-            Source::Unavailable(Unavailable::Failed(error)) => {
-                children.push(Node::Alert { text: format!("The library could not be read. {error}") });
+            Source::Unavailable(Unavailable::Old) => {
+                children.push(text("Zotero 6 runs, but its library was not found on this computer. Update to Zotero 7 or later, or close Zotero and choose Try again.", false));
                 children.push(button("reload", "Try again", true));
+            }
+            Source::Unavailable(Unavailable::Failed(error)) => {
+                children.push(Node::Alert { text: "Your Zotero library could not be read. Close Zotero and open it again, then choose Try again.".to_string() });
+                children.push(button("reload", "Try again", true));
+                // For a problem report; most people never need it.
+                children.push(text(format!("Details: {error}"), true));
             }
         }
         send(&AddonMessage::SetView { view: Node::Column { id: None, children } });
@@ -921,6 +969,22 @@ mod tests {
         assert_eq!(snippet(text, "effect of NOISE").unwrap(), "… before it all. Here we measure the effect of noise on sleep in mice over many nights and days and weeks, …");
         assert_eq!(snippet("Kurz: Lärm stört.", "lärm").unwrap(), "Kurz: Lärm stört.");
         assert!(snippet("nothing", "else").is_none());
+    }
+
+    #[test]
+    fn a_missing_linked_file_keeps_its_link() {
+        let dir = std::env::temp_dir().join(format!("editor-zotero-missing-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".editor/managed")).unwrap();
+        std::fs::write(dir.join(".editor/managed/refs.bib.json"), "{}").unwrap();
+        let link = Link { path: "refs.bib".to_string(), library: "user".to_string(), ..Link::default() };
+        let mut app = App { project: Some(dir.clone()), links: vec![link.clone()], ..App::default() };
+        assert!(app.deleted(&link));
+        assert_eq!(app.links, std::slice::from_ref(&link));
+        assert!(dir.join(".editor/managed/refs.bib.json").exists());
+        assert!(app.link_states["refs.bib"].error.as_deref().unwrap().contains("missing"));
+        std::fs::write(dir.join("refs.bib"), "").unwrap();
+        assert!(!app.deleted(&link));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

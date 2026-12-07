@@ -60,7 +60,12 @@ impl Link {
             let mut index = 0;
             while index < keys.len() {
                 let parent = keys[index].clone();
-                keys.extend(collections.iter().filter(|collection| collection.library == self.library && collection.parent.as_deref() == Some(parent.as_str())).map(|collection| collection.key.clone()));
+                // A broken database can hold a cycle: each collection once.
+                for collection in collections.iter().filter(|collection| collection.library == self.library && collection.parent.as_deref() == Some(parent.as_str())) {
+                    if !keys.contains(&collection.key) {
+                        keys.push(collection.key.clone());
+                    }
+                }
                 index += 1;
             }
         }
@@ -152,6 +157,13 @@ mod tests {
         assert_eq!(collection_path("K", "user", &collections), "Diss / Kap 3");
         let everything = Link { collection: None, ..link };
         assert_eq!(everything.covers(&items, &collections).len(), 3);
+    }
+
+    #[test]
+    fn a_collection_cycle_ends() {
+        let collections = vec![collection("A", "A", Some("B")), collection("B", "B", Some("A"))];
+        let link = Link { path: "r.bib".into(), library: "user".into(), collection: Some("A".into()), subcollections: true };
+        assert_eq!(link.collection_keys(&collections), ["A", "B"]);
     }
 
     #[test]
