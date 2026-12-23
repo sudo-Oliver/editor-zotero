@@ -550,10 +550,14 @@ impl App {
             send(&AddonMessage::CitationInfo { key: key.to_string(), sections: Vec::new(), actions: Vec::new() });
             return;
         };
-        let details: Details = match (&self.data_dir, &self.source) {
-            (Some(dir), _) => crate::sqlite::read(dir, |database| database.details(dir, &item.library_id(), &item.key)),
-            (None, Source::Local { .. }) => local::details(&item.library_id(), &item.key),
-            _ => Ok(Details::default()),
+        let local = matches!(self.source, Source::Local { .. });
+        let details: Details = match &self.data_dir {
+            // A running Zotero may hold its database locked; its local API
+            // knows the same then.
+            Some(dir) => crate::sqlite::read(dir, |database| database.details(dir, &item.library_id(), &item.key))
+                .or_else(|error| if local { local::details(&item.library_id(), &item.key) } else { Err(error) }),
+            None if local => local::details(&item.library_id(), &item.key),
+            None => Ok(Details::default()),
         }
         .unwrap_or_default();
         let mut sections = Vec::new();
